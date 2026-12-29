@@ -1,7 +1,7 @@
 # Backlog
 
 ## P0 launch blockers
-- [ ] Keep the worker offline until the job allowlist and paid-provider switch merge and restoration is separately authorized. Address repeated side effects after lost completion writes separately.
+- [ ] Keep the worker offline until the job allowlist and paid-provider switch merge and restoration is separately authorized. Address duplicate side effects after process loss, cache eviction or redelivery to another worker separately.
 - [ ] Review and staging-test PR #37: real persistent Telegram chat buttons, contextual inline Web App launch buttons, correct published archive/Add Profile destinations, and unchanged TikTok Quick Save.
 - [ ] Design tenant-scoped personal /status separate from admin-only global system health and durable notification outbox.
 - [ ] Build Instagram/TikTok universal one-paste intent router with explicit media/profile/story actions and capability gates.

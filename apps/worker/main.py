@@ -34,7 +34,9 @@ MAX_LOOP_FAILURES = 20
 INITIAL_BACKOFF = 1
 MAX_BACKOFF = 30
 COMPLETION_ATTEMPTS = 3
-COMPLETION_DELAY = 0.25
+COMPLETION_DELAY = 2
+COMPLETION_WRITE_TIMEOUT = 10
+MAX_PENDING_RESULTS = 32
 
 
 async def notify(bot, chat_id, text):
@@ -139,11 +141,13 @@ async def main():
 
 
 async def run_worker(db, repo, queue, bot, worker_id, *, stop_signal=None, sleep=asyncio.sleep):
+    # Only unsaved results, never job inputs. A process restart loses this cache.
+    pending = {}
     failures = 0
     delay = INITIAL_BACKOFF
     while stop_signal is None or not stop_signal.is_set():
         try:
-            await run_iteration(db, repo, queue, bot, worker_id, sleep)
+            await run_iteration(db, repo, queue, bot, worker_id, sleep, pending)
         except Exception as exc:
             logger.warning("iteration_failed %s", type(exc).__name__)
             failures += 1
@@ -156,7 +160,25 @@ async def run_worker(db, repo, queue, bot, worker_id, *, stop_signal=None, sleep
             delay = INITIAL_BACKOFF
 
 
-async def run_iteration(db, repo, queue, bot, worker_id, sleep):
+async def persist_result(repo, queue, msg, job_id, result, pending, sleep):
+    for attempt in range(COMPLETION_ATTEMPTS):
+        try:
+            async with asyncio.timeout(COMPLETION_WRITE_TIMEOUT):
+                await repo.complete_job(job_id, result)
+            break
+        except Exception as exc:
+            logger.warning("completion_failed %s %s", type(exc).__name__, job_id)
+            if attempt + 1 == COMPLETION_ATTEMPTS:
+                if job_id not in pending and len(pending) >= MAX_PENDING_RESULTS:
+                    pending.pop(next(iter(pending)))
+                pending[job_id] = result
+                raise
+            await sleep(COMPLETION_DELAY * 2**attempt)
+    pending.pop(job_id, None)
+    await queue.archive(msg["msg_id"])
+
+
+async def run_iteration(db, repo, queue, bot, worker_id, sleep, pending):
     await db.pool.execute(
         "update worker_heartbeats set last_seen_at=now() where worker_id=$1", worker_id)
     for msg in await queue.claim(1):
@@ -171,7 +193,15 @@ async def run_iteration(db, repo, queue, bot, worker_id, sleep):
             continue
         job = await repo.get_job(job_id)
         if not job or job["status"] == "completed":
-            await queue.archive(msg["msg_id"]); continue
+            pending.pop(job_id, None)
+            await queue.archive(msg["msg_id"])
+            continue
+        # A write outage consumed a delivery, not another processor attempt.
+        if job_id in pending:
+            if job["status"] == "running":
+                await persist_result(repo, queue, msg, job_id, pending[job_id], pending, sleep)
+                continue
+            del pending[job_id]
         if msg["read_ct"] > settings.queue_max_attempts:
             exc = RuntimeError("Maximum delivery attempts exceeded")
             await dead_letter(db, queue, repo, msg, job_id, exc)
@@ -269,16 +299,7 @@ async def run_iteration(db, repo, queue, bot, worker_id, sleep):
             # Otherwise do not archive: VT expiry is the retry mechanism.
         else:
             # Infrastructure errors here must never enter processor failure handling.
-            for attempt in range(COMPLETION_ATTEMPTS):
-                try:
-                    await repo.complete_job(job_id, result)
-                    break
-                except Exception as exc:
-                    logger.warning("completion_failed %s %s", type(exc).__name__, job_id)
-                    if attempt + 1 == COMPLETION_ATTEMPTS:
-                        raise
-                    await sleep(COMPLETION_DELAY)
-            await queue.archive(msg["msg_id"])
+            await persist_result(repo, queue, msg, job_id, result, pending, sleep)
         finally:
             stop.set()
             hb.cancel()

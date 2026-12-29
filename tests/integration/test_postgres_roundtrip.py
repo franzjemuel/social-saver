@@ -1,6 +1,7 @@
 """Real database/worker tests; opt in only with the disposable runner's DSN."""
 import asyncio
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, nullcontext
+from types import SimpleNamespace
 import hashlib
 import json
 import os
@@ -1223,6 +1224,53 @@ async def test_canary_transaction_leaves_no_queue(database, monkeypatch):
     assert all(outcome['ok'] for outcome in outcomes), outcomes
     after = await database.pool.fetch('select queue_name from pgmq.list_queues() order by queue_name')
     assert before == after
+
+
+@pytest.mark.parametrize("transactional", [True, False], ids=["rollback", "no-transaction-control"])
+async def test_quarantine_atomicity(database, transactional):
+    from apps.worker.main import quarantine
+
+    pool = database.pool
+    mid = await pool.fetchval("select pgmq.send('media_jobs',$1::jsonb,0)", {"version": 1})
+    msg = await pool.fetchrow(
+        "select msg_id,read_ct,message from pgmq.q_media_jobs where msg_id=$1", mid)
+
+    async def counts():
+        return tuple(await pool.fetchrow(
+            """select
+               (select count(*) from pgmq.q_media_jobs where msg_id=$1),
+               (select count(*) from pgmq.a_media_jobs where msg_id=$1),
+               (select count(*) from dead_letter_events
+                where source_queue='media_jobs' and source_msg_id=$1),
+               (select count(*) from pgmq.q_dead_letter_jobs
+                where message->>'source_queue'='media_jobs' and message->>'source_msg_id'=$2)""",
+            mid, str(mid)))
+
+    async with pool.acquire() as con:
+        async def inject(sql, *args):
+            if "pgmq.archive" in sql:
+                # Both earlier writes must be visible on this connection before failure.
+                assert await con.fetchval(
+                    "select exists(select from dead_letter_events where source_queue='media_jobs' and source_msg_id=$1)", mid)
+                assert await con.fetchval(
+                    "select exists(select from pgmq.q_dead_letter_jobs where message->>'source_msg_id'=$1)", str(mid))
+                return await con.fetchval("select 1/0")
+            return await con.fetchval(sql, *args)
+
+        # Only the negative control removes the transaction. Both use real SQL.
+        proxy = SimpleNamespace(fetchval=inject, transaction=con.transaction if transactional else nullcontext)
+        db = SimpleNamespace(pool=SimpleNamespace(acquire=lambda: nullcontext(proxy)))
+        with pytest.raises(asyncpg.DivisionByZeroError):
+            await quarantine(db, msg)
+
+    state = await counts()
+    if transactional:
+        assert state == (1, 0, 0, 0)
+    else:
+        # Without the transaction the rollback assertion above would fail.
+        assert state == (1, 0, 1, 1)
+    await quarantine(database, msg)
+    assert await counts() == (0, 1, 1, 1)
 
 
 async def test_real_worker_completes_and_archives_job(database, tmp_path):

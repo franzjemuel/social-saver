@@ -208,3 +208,54 @@ async def test_cancel_stops_heartbeat(h):
         await task
     assert beats[0].done()
     h.queue.archive.assert_not_awaited()
+
+
+@pytest.mark.parametrize("attempt", [2, 3])
+async def test_unsaved_result_recovered_on_redelivery(h, attempt):
+    h.job["status"] = "running"
+    h.repo.complete_job.side_effect = [OSError(), OSError(), OSError(), None]
+    await h.run(message(attempt=attempt), None, message(attempt=attempt + 1))
+    assert h.sleep.await_args_list == [call(2), call(4), call(1)]
+    assert h.repo.complete_job.await_args_list == [call(JOB, {"ok": True})] * 4
+    h.process.assert_awaited_once()
+    h.repo.start_job.assert_awaited_once()
+    h.queue.archive.assert_awaited_once_with(1)
+    h.repo.fail_job.assert_not_awaited()
+    h.queue.send_dead_letter.assert_not_awaited()
+    h.bot.send_message.assert_not_awaited()
+
+
+async def test_sustained_completion_outage(h):
+    h.job["status"] = "running"
+    h.repo.complete_job.side_effect = OSError()
+    with pytest.raises(OSError):
+        await h.run(*(message(attempt=n) for n in range(3, 23)))
+    assert h.repo.complete_job.await_count == 60
+    h.process.assert_awaited_once()
+    h.repo.fail_job.assert_not_awaited()
+    h.queue.archive.assert_not_awaited()
+    h.queue.send_dead_letter.assert_not_awaited()
+    h.bot.send_message.assert_not_awaited()
+
+
+async def test_cancel_during_completion_backoff(h):
+    h.repo.complete_job.side_effect = OSError()
+    h.sleep.side_effect = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await h.run(message(attempt=3))
+    h.repo.complete_job.assert_awaited_once()
+    h.queue.archive.assert_not_awaited()
+    assert not any(t.get_coro().__name__ == "heartbeat" for t in asyncio.all_tasks())
+
+
+async def test_completion_timeout_is_bounded(h, monkeypatch):
+    monkeypatch.setattr(worker, "COMPLETION_WRITE_TIMEOUT", 0)
+
+    async def hang(*args):
+        await asyncio.Event().wait()
+
+    h.repo.complete_job.side_effect = hang
+    await h.run(message(attempt=3))
+    assert h.repo.complete_job.await_count == 3
+    h.queue.archive.assert_not_awaited()
+    h.repo.fail_job.assert_not_awaited()
