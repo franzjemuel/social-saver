@@ -1,5 +1,10 @@
 # Project state
 
+## Worker crash safety — review only
+
+Malformed messages are quarantined atomically. Completion retries and queue backoff are separate from processor failures. No hosted worker was started or tested.
+
+
 ## Native Telegram chat buttons — PR #37, review only
 
 - The bot navigation PR adds real persistent reply-keyboard buttons beside

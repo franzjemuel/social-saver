@@ -1226,6 +1226,18 @@ async def test_canary_transaction_leaves_no_queue(database, monkeypatch):
 
 
 async def test_real_worker_completes_and_archives_job(database, tmp_path):
+    await _worker_roundtrip(database, tmp_path)
+
+
+async def test_real_worker_quarantines_bad_messages(database, tmp_path):
+    bad = {}
+    for body in ({"version": 1}, {"version": 1, "job_id": "not-a-uuid"}, []):
+        mid = await database.pool.fetchval("select pgmq.send('media_jobs',$1::jsonb,0)", body)
+        bad[mid] = body
+    await _worker_roundtrip(database, tmp_path, bad)
+
+
+async def _worker_roundtrip(database, tmp_path, bad=None):
     repo = Repository(database.pool)
     queue = JobQueue(database.pool)
     owner = await database.pool.fetchval('insert into app_users default values returning id')
@@ -1259,6 +1271,24 @@ async def test_real_worker_completes_and_archives_job(database, tmp_path):
             assert job['result']['message'] == 'Worker test successful'
             heartbeat = await database.pool.fetchrow('select metadata from worker_heartbeats where worker_id=$1', job['result']['worker_id'])
             assert heartbeat['metadata']['pid'] == process.pid
+            for mid, body in (bad or {}).items():
+                await wait_for_archive(mid)
+                events = await database.pool.fetch(
+                    """select job_id,error_code,payload from dead_letter_events
+                       where source_queue='media_jobs' and source_msg_id=$1""", mid)
+                assert len(events) == 1
+                event = events[0]
+                assert event["job_id"] is None and event["error_code"] == "MALFORMED_MESSAGE"
+                copies = await database.pool.fetch(
+                    """select message from pgmq.q_dead_letter_jobs
+                       where message->>'source_queue'='media_jobs' and message->>'source_msg_id'=$1""",
+                    str(mid))
+                assert len(copies) == 1
+                payload = copies[0]["message"]
+                assert payload == event["payload"]
+                assert payload["job_id"] is None and payload["original_message"] == body
+                assert payload["read_ct"] == 1
+            assert process.returncode is None
             duplicate_id = await queue.send(str(job_id))
             duplicate = await wait_for_archive(duplicate_id)
             assert duplicate['result'] == job['result']
