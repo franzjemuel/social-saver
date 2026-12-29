@@ -10,6 +10,9 @@ POLL_INTERVAL = 0.5
 # select/update that pgmq.read() performs, restricted to eligible messages, so a
 # held message is never read, delayed or charged an attempt. Messages without a
 # matching job stay eligible because the worker quarantines or archives them.
+# The pattern must accept only text that PostgreSQL can cast, or one bad message
+# would fail every claim. It allows 32 hex digits with optional hyphens after
+# digits 8, 12, 16 and 20, all of which uuid accepts.
 CLAIM_ALLOWED = """
 with eligible as (
   select m.msg_id

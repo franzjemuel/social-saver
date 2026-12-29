@@ -30,8 +30,33 @@ worker logs the runnable types and the number of unknown names at startup.
   files are not physically deleted.
 
 The claim query uses the `pgmq.q_<queue>` table directly because `pgmq.read()`
-cannot filter on the `jobs` table. Recheck it when PGMQ is upgraded. The worker's
-database role needs `SELECT` and `UPDATE` on that table.
+cannot filter on the `jobs` table. Recheck it when PGMQ is upgraded.
+
+### Check hosted permissions before restoring the worker
+
+This query only reads the catalog. Find the row for the username in the worker's
+`DATABASE_URL` (for a Supabase pooler username such as `postgres.<project>`, the
+role is `postgres`). The first four checks must be true and both `rls_applies`
+columns false. No rows at all means the queue or `jobs` table was not found.
+
+```sql
+select r.rolname as role,
+       has_schema_privilege(r.oid, 'pgmq', 'USAGE') as pgmq_usage,
+       has_table_privilege(r.oid, q.oid, 'SELECT') as queue_select,
+       has_table_privilege(r.oid, q.oid, 'UPDATE') as queue_update,
+       has_table_privilege(r.oid, j.oid, 'SELECT') as jobs_select,
+       q.relrowsecurity and not (r.rolsuper or r.rolbypassrls
+         or (pg_has_role(r.oid, q.relowner, 'USAGE') and not q.relforcerowsecurity)) as queue_rls_applies,
+       j.relrowsecurity and not (r.rolsuper or r.rolbypassrls
+         or (pg_has_role(r.oid, j.relowner, 'USAGE') and not j.relforcerowsecurity)) as jobs_rls_applies,
+       (select extversion from pg_extension where extname = 'pgmq') as pgmq_version,
+       current_setting('server_version') as postgres_version
+from pg_roles r
+cross join (select * from pg_class where oid = to_regclass('pgmq.q_media_jobs')) q
+cross join (select * from pg_class where oid = to_regclass('public.jobs')) j
+where r.rolcanlogin
+order by r.rolname;
+```
 
 ## Paid providers
 
@@ -46,8 +71,12 @@ inside the provider adapter immediately before the request. In addition:
 
 `TIKTOK_HIGHLIGHTS_SYNC_ENABLED` and `TIKTOK_HIGHLIGHTS_MEDIA_ENABLED` still apply.
 
-## Known limit
+## Hard prerequisite: watch scheduler
 
 `dispatch_due_watches()` runs in the database and does not know about this list.
 It still queues `poll_watch` jobs for active watches, and blocked ones accumulate.
-Changing it needs a migration. Check for active watches before starting services.
+Changing it needs a migration.
+
+**Do not restore the worker or the bot until that migration is merged and
+applied.** The scheduler must respect disabled job types and must not queue a
+second poll while one is pending.
