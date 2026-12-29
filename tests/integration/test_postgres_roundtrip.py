@@ -1,6 +1,7 @@
 """Real database/worker tests; opt in only with the disposable runner's DSN."""
 import asyncio
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, nullcontext
+from types import SimpleNamespace
 import hashlib
 import json
 import os
@@ -1225,7 +1226,66 @@ async def test_canary_transaction_leaves_no_queue(database, monkeypatch):
     assert before == after
 
 
+@pytest.mark.parametrize("transactional", [True, False], ids=["rollback", "no-transaction-control"])
+async def test_quarantine_atomicity(database, transactional):
+    from apps.worker.main import quarantine
+
+    pool = database.pool
+    mid = await pool.fetchval("select pgmq.send('media_jobs',$1::jsonb,0)", {"version": 1})
+    msg = await pool.fetchrow(
+        "select msg_id,read_ct,message from pgmq.q_media_jobs where msg_id=$1", mid)
+
+    async def counts():
+        return tuple(await pool.fetchrow(
+            """select
+               (select count(*) from pgmq.q_media_jobs where msg_id=$1),
+               (select count(*) from pgmq.a_media_jobs where msg_id=$1),
+               (select count(*) from dead_letter_events
+                where source_queue='media_jobs' and source_msg_id=$1),
+               (select count(*) from pgmq.q_dead_letter_jobs
+                where message->>'source_queue'='media_jobs' and message->>'source_msg_id'=$2)""",
+            mid, str(mid)))
+
+    async with pool.acquire() as con:
+        async def inject(sql, *args):
+            if "pgmq.archive" in sql:
+                # Both earlier writes must be visible on this connection before failure.
+                assert await con.fetchval(
+                    "select exists(select from dead_letter_events where source_queue='media_jobs' and source_msg_id=$1)", mid)
+                assert await con.fetchval(
+                    "select exists(select from pgmq.q_dead_letter_jobs where message->>'source_msg_id'=$1)", str(mid))
+                return await con.fetchval("select 1/0")
+            return await con.fetchval(sql, *args)
+
+        # Only the negative control removes the transaction. Both use real SQL.
+        proxy = SimpleNamespace(fetchval=inject, transaction=con.transaction if transactional else nullcontext)
+        db = SimpleNamespace(pool=SimpleNamespace(acquire=lambda: nullcontext(proxy)))
+        with pytest.raises(asyncpg.DivisionByZeroError):
+            await quarantine(db, msg)
+
+    state = await counts()
+    if transactional:
+        assert state == (1, 0, 0, 0)
+    else:
+        # Without the transaction the rollback assertion above would fail.
+        assert state == (1, 0, 1, 1)
+    await quarantine(database, msg)
+    assert await counts() == (0, 1, 1, 1)
+
+
 async def test_real_worker_completes_and_archives_job(database, tmp_path):
+    await _worker_roundtrip(database, tmp_path)
+
+
+async def test_real_worker_quarantines_bad_messages(database, tmp_path):
+    bad = {}
+    for body in ({"version": 1}, {"version": 1, "job_id": "not-a-uuid"}, []):
+        mid = await database.pool.fetchval("select pgmq.send('media_jobs',$1::jsonb,0)", body)
+        bad[mid] = body
+    await _worker_roundtrip(database, tmp_path, bad)
+
+
+async def _worker_roundtrip(database, tmp_path, bad=None):
     repo = Repository(database.pool)
     queue = JobQueue(database.pool)
     owner = await database.pool.fetchval('insert into app_users default values returning id')
@@ -1259,6 +1319,24 @@ async def test_real_worker_completes_and_archives_job(database, tmp_path):
             assert job['result']['message'] == 'Worker test successful'
             heartbeat = await database.pool.fetchrow('select metadata from worker_heartbeats where worker_id=$1', job['result']['worker_id'])
             assert heartbeat['metadata']['pid'] == process.pid
+            for mid, body in (bad or {}).items():
+                await wait_for_archive(mid)
+                events = await database.pool.fetch(
+                    """select job_id,error_code,payload from dead_letter_events
+                       where source_queue='media_jobs' and source_msg_id=$1""", mid)
+                assert len(events) == 1
+                event = events[0]
+                assert event["job_id"] is None and event["error_code"] == "MALFORMED_MESSAGE"
+                copies = await database.pool.fetch(
+                    """select message from pgmq.q_dead_letter_jobs
+                       where message->>'source_queue'='media_jobs' and message->>'source_msg_id'=$1""",
+                    str(mid))
+                assert len(copies) == 1
+                payload = copies[0]["message"]
+                assert payload == event["payload"]
+                assert payload["job_id"] is None and payload["original_message"] == body
+                assert payload["read_ct"] == 1
+            assert process.returncode is None
             duplicate_id = await queue.send(str(job_id))
             duplicate = await wait_for_archive(duplicate_id)
             assert duplicate['result'] == job['result']
@@ -1272,6 +1350,15 @@ async def test_real_worker_completes_and_archives_job(database, tmp_path):
                 except asyncio.TimeoutError:
                     process.kill()
                     await process.wait()
+            # SIGTERM can leave a five-second server-side poll alive after the
+            # process exits. Do not let it claim the next test's first message.
+            async with asyncio.timeout(10):
+                while await database.pool.fetchval(
+                    """select exists(select from pg_stat_activity
+                       where datname=current_database() and pid<>pg_backend_pid()
+                         and state='active' and query like 'select * from pgmq.read_with_poll(%')"""
+                ):
+                    await asyncio.sleep(0.1)
 
 
 async def test_tiktok_quick_save_delivery_claim_is_durable_and_tenant_scoped(database):

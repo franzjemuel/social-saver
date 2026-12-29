@@ -1,5 +1,10 @@
 # Project state
 
+## Worker crash safety — review only
+
+Malformed messages are quarantined atomically. Three timed completion writes use 2s and 4s delays. The same worker can recover up to 32 unsaved results on redelivery of running jobs, including after the processor attempt limit. No hosted worker was started or tested.
+
+
 ## Native Telegram chat buttons — PR #37, review only
 
 - The bot navigation PR adds real persistent reply-keyboard buttons beside

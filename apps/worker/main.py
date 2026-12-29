@@ -1,4 +1,5 @@
-import asyncio, os, socket
+import asyncio, logging, os, socket
+from uuid import UUID
 from aiogram import Bot
 from core.config import settings
 from core.database import Database
@@ -28,12 +29,56 @@ from core.observability import init_observability, capture_job_exception
 from core.rate_limits import provider_concurrency
 from core.readiness import start_readiness_server
 
+logger = logging.getLogger(__name__)
+MAX_LOOP_FAILURES = 20
+INITIAL_BACKOFF = 1
+MAX_BACKOFF = 30
+COMPLETION_ATTEMPTS = 3
+COMPLETION_DELAY = 2
+COMPLETION_WRITE_TIMEOUT = 10
+MAX_PENDING_RESULTS = 32
+
+
+async def notify(bot, chat_id, text):
+    try:
+        await bot.send_message(chat_id, text)
+    except Exception as exc:
+        logger.warning("notice_failed %s", type(exc).__name__)
+
+
+async def quarantine(db, msg):
+    code = "MALFORMED_MESSAGE"
+    payload = {
+        "version": 1, "job_id": None, "source_queue": settings.queue_name,
+        "source_msg_id": msg["msg_id"], "read_ct": msg["read_ct"],
+        "error_code": code, "error_message": code, "original_message": msg["message"],
+    }
+    # Queue helpers acquire separate connections. All three writes must share one.
+    async with db.pool.acquire() as con:
+        async with con.transaction():
+            inserted = await con.fetchval(
+                """insert into dead_letter_events(job_id,source_queue,source_msg_id,read_count,error_code,error_message,payload)
+                   values(NULL,$1,$2,$3,$4,$4,$5)
+                   on conflict(source_queue,source_msg_id) do nothing returning id""",
+                settings.queue_name, msg["msg_id"], msg["read_ct"], code, payload,
+            )
+            if inserted is not None:
+                await con.fetchval("select pgmq.send('dead_letter_jobs',$1::jsonb,0)", payload)
+            if not await con.fetchval(
+                "select pgmq.archive($1::text,$2::bigint)", settings.queue_name, msg["msg_id"]
+            ):
+                raise RuntimeError("quarantine_archive_failed")
+
+
 async def heartbeat(queue, msg_id, stop):
     while not stop.is_set():
         try:
             await asyncio.wait_for(stop.wait(), timeout=settings.queue_heartbeat_seconds)
         except asyncio.TimeoutError:
-            await queue.extend_visibility(msg_id, settings.queue_long_job_visibility_seconds)
+            try:
+                await queue.extend_visibility(msg_id, settings.queue_long_job_visibility_seconds)
+            except Exception as exc:
+                logger.warning("visibility_failed %s %s", type(exc).__name__, msg_id)
 
 async def dead_letter(db, queue, repo, msg, job_id, exc):
     code = type(exc).__name__.upper()
@@ -61,12 +106,7 @@ async def complete_terminal_failure(repo, queue, bot, msg, job_id, job, exc):
     code = type(exc).__name__.upper()
     await repo.fail_job(job_id, code, str(exc))
     if getattr(exc, "notify_user", True):
-        try:
-            await bot.send_message(job["telegram_chat_id"], f"❌ {str(exc)}")
-        except Exception:
-            # A blocked/deleted Telegram DM must not strand an already-terminal
-            # queue message or retry its original provider/storage work.
-            pass
+        await notify(bot, job["telegram_chat_id"], f"❌ {str(exc)}")
     await queue.archive(msg["msg_id"])
 
 
@@ -97,134 +137,178 @@ async def main():
 
     readiness_server = await start_readiness_server(ready_probe, port=settings.port)
 
-    while True:
-        await db.pool.execute(
-          "update worker_heartbeats set last_seen_at=now() where worker_id=$1",worker_id)
-        messages = await queue.claim(1)
-        for msg in messages:
-            job_id = msg["message"]["job_id"]
-            job = await repo.get_job(job_id)
-            if not job or job["status"] == "completed":
-                await queue.archive(msg["msg_id"]); continue
-            if msg["read_ct"] > settings.queue_max_attempts:
-                exc = RuntimeError("Maximum delivery attempts exceeded")
-                await dead_letter(db, queue, repo, msg, job_id, exc)
-                await bot.send_message(job["telegram_chat_id"], "❌ This job could not be completed after several attempts.")
-                continue
+    await run_worker(db, repo, queue, bot, worker_id)
 
-            stop = asyncio.Event()
-            hb = asyncio.create_task(heartbeat(queue, msg["msg_id"], stop))
-            try:
-                await repo.start_job(job_id)
-                if job["job_type"] == "test":
-                    await asyncio.sleep(2)
-                    result = {"message":"Worker test successful","worker_id":worker_id,"attempt":msg["read_ct"]}
-                    success_message = None
-                elif job["job_type"] == "resolve_media":
-                    async with provider_concurrency.for_platform("instagram"):
-                        result = await process_resolve_media(job, repo, bot, db.pool)
-                    success_message = None
-                elif job["job_type"] == "tiktok_quick_save":
-                    async with provider_concurrency.for_platform("tiktok"):
-                        result = await process_tiktok_quick_save(job, repo, bot)
-                    success_message = None
-                elif job["job_type"] == "resolve_stories":
-                    async with provider_concurrency.for_platform("instagram"):
-                        result = await process_resolve_stories(job, repo, bot)
-                    success_message = None
-                elif job["job_type"] == "deliver_story":
-                    result = await process_deliver_story(job, repo, bot)
-                    success_message = None
-                elif job["job_type"] == "poll_watch":
-                    async with provider_concurrency.for_platform("instagram"):
-                        result = await process_poll_watch(job, db)
-                    success_message = None
-                elif job["job_type"] == "record_live":
-                    async with provider_concurrency.for_platform("instagram"):
-                        result = await process_record_live(job, db)
-                    success_message = None
-                elif job["job_type"] == "finalize_live":
-                    result = await process_finalize_live(job, db, bot)
-                    success_message = None
-                elif job["job_type"] == "purge_archive":
-                    result = await process_purge_archive(job, repo)
-                    success_message = None
-                elif job["job_type"] == "purge_account":
-                    result = await process_purge_account(job, repo)
-                    success_message = None
-                elif job["job_type"] == "archive_profile_media":
-                    async with provider_concurrency.for_platform("tiktok"):
-                        result = await process_archive_profile_media(job, repo)
-                    success_message = None
-                elif job["job_type"] == "deliver_profile_photos":
-                    result = await process_deliver_profile_photos(job, repo, bot)
-                    success_message = None
-                elif job["job_type"] == "validate_profile_import":
-                    async with provider_concurrency.for_platform("tiktok"):
-                        result = await process_validate_profile_import(job)
-                    success_message = None
-                elif job["job_type"] == "import_profile":
-                    async with provider_concurrency.for_platform("tiktok"):
-                        result = await process_import_profile(job, repo)
-                    success_message = None
-                elif job["job_type"] == "sync_profile":
-                    async with provider_concurrency.for_platform("tiktok"):
-                        result = await process_sync_profile(job, repo)
-                    success_message = None
-                elif job["job_type"] == "full_sync_profile":
-                    async with provider_concurrency.for_platform("tiktok"):
-                        result = await process_full_sync_profile(job, repo)
-                    success_message = None
-                elif job["job_type"] == "sync_profile_highlights":
-                    async with provider_concurrency.for_platform("tiktok"):
-                        result = await process_sync_profile_highlights(job, repo)
-                    success_message = None
-                elif job["job_type"] == "archive_highlight_story_media":
-                    async with provider_concurrency.for_platform("tiktok"):
-                        result = await process_archive_highlight_story_media(job, repo)
-                    success_message = None
-                else:
-                    raise ValueError(f"Unknown job type: {job['job_type']}")
 
+async def run_worker(db, repo, queue, bot, worker_id, *, stop_signal=None, sleep=asyncio.sleep):
+    # Only unsaved results, never job inputs. A process restart loses this cache.
+    pending = {}
+    failures = 0
+    delay = INITIAL_BACKOFF
+    while stop_signal is None or not stop_signal.is_set():
+        try:
+            await run_iteration(db, repo, queue, bot, worker_id, sleep, pending)
+        except Exception as exc:
+            logger.warning("iteration_failed %s", type(exc).__name__)
+            failures += 1
+            if failures >= MAX_LOOP_FAILURES:
+                raise
+            await sleep(delay)
+            delay = min(MAX_BACKOFF, delay * 2)
+        else:
+            failures = 0
+            delay = INITIAL_BACKOFF
+
+
+async def persist_result(repo, queue, msg, job_id, result, pending, sleep):
+    for attempt in range(COMPLETION_ATTEMPTS):
+        try:
+            async with asyncio.timeout(COMPLETION_WRITE_TIMEOUT):
                 await repo.complete_job(job_id, result)
-                if success_message:
-                    await bot.send_message(job["telegram_chat_id"], success_message)
-                await queue.archive(msg["msg_id"])
-            except TerminalProviderError as exc:
-                await complete_terminal_failure(repo, queue, bot, msg, job_id, job, exc)
-            except TikTokProfileValidationFailure as exc:
-                # Validation errors are rendered through the Mini App status API;
-                # do not expose provider details or send an unrelated bot message.
-                await repo.fail_job(job_id, exc.code.upper(), exc.code)
-                await queue.archive(msg["msg_id"])
-            except TikTokProfileImportFailure as exc:
-                await repo.fail_job(job_id, exc.code.upper(), exc.code)
-                await queue.archive(msg["msg_id"])
-            except TikTokProfileSyncFailure as exc:
-                await repo.fail_job(job_id, exc.code.upper(), exc.code)
-                await queue.archive(msg["msg_id"])
-            except TikTokProfileFullSyncFailure as exc:
-                await repo.fail_job(job_id, exc.code.upper(), exc.code)
-                await queue.archive(msg["msg_id"])
-            except TikTokProfileHighlightSyncFailure as exc:
-                # Highlight metadata failures are Mini App status only.  Do
-                # not emit a bot notice that could itself strand queue cleanup.
-                await repo.fail_job(job_id, exc.code.upper(), exc.code)
-                await queue.archive(msg["msg_id"])
-            except TikTokHighlightStoryMediaFailure as exc:
-                # Feature-disabled and malformed/manual-only Highlight media
-                # jobs are terminal status-only outcomes, never Instagram
-                # retries or unrelated Telegram notifications.
-                await complete_highlight_story_media_failure(repo, queue, msg, job_id, exc)
-            except Exception as exc:
-                capture_job_exception(exc,job)
-                if msg["read_ct"] >= settings.queue_max_attempts:
-                    await dead_letter(db, queue, repo, msg, job_id, exc)
-                    await bot.send_message(job["telegram_chat_id"], "❌ Instagram is temporarily unavailable for this link. Please try again later.")
-                # Otherwise do not archive: VT expiry is the retry mechanism.
-            finally:
-                stop.set(); hb.cancel()
-                try: await hb
-                except asyncio.CancelledError: pass
+            break
+        except Exception as exc:
+            logger.warning("completion_failed %s %s", type(exc).__name__, job_id)
+            if attempt + 1 == COMPLETION_ATTEMPTS:
+                if job_id not in pending and len(pending) >= MAX_PENDING_RESULTS:
+                    pending.pop(next(iter(pending)))
+                pending[job_id] = result
+                raise
+            await sleep(COMPLETION_DELAY * 2**attempt)
+    pending.pop(job_id, None)
+    await queue.archive(msg["msg_id"])
 
-if __name__ == "__main__": asyncio.run(main())
+
+async def run_iteration(db, repo, queue, bot, worker_id, sleep, pending):
+    await db.pool.execute(
+        "update worker_heartbeats set last_seen_at=now() where worker_id=$1", worker_id)
+    for msg in await queue.claim(1):
+        body = msg["message"]
+        raw = body.get("job_id") if isinstance(body, dict) else None
+        try:
+            job_id = str(UUID(raw)) if isinstance(raw, str) else None
+        except ValueError:
+            job_id = None
+        if job_id is None:
+            await quarantine(db, msg)
+            continue
+        job = await repo.get_job(job_id)
+        if not job or job["status"] == "completed":
+            pending.pop(job_id, None)
+            await queue.archive(msg["msg_id"])
+            continue
+        # A write outage consumed a delivery, not another processor attempt.
+        if job_id in pending:
+            if job["status"] == "running":
+                await persist_result(repo, queue, msg, job_id, pending[job_id], pending, sleep)
+                continue
+            del pending[job_id]
+        if msg["read_ct"] > settings.queue_max_attempts:
+            exc = RuntimeError("Maximum delivery attempts exceeded")
+            await dead_letter(db, queue, repo, msg, job_id, exc)
+            await notify(bot, job["telegram_chat_id"], "❌ This job could not be completed after several attempts.")
+            continue
+        await repo.start_job(job_id)
+        stop = asyncio.Event()
+        hb = asyncio.create_task(heartbeat(queue, msg["msg_id"], stop))
+        try:
+            if job["job_type"] == "test":
+                await sleep(2)
+                result = {"message":"Worker test successful","worker_id":worker_id,"attempt":msg["read_ct"]}
+            elif job["job_type"] == "resolve_media":
+                async with provider_concurrency.for_platform("instagram"):
+                    result = await process_resolve_media(job, repo, bot, db.pool)
+            elif job["job_type"] == "tiktok_quick_save":
+                async with provider_concurrency.for_platform("tiktok"):
+                    result = await process_tiktok_quick_save(job, repo, bot)
+            elif job["job_type"] == "resolve_stories":
+                async with provider_concurrency.for_platform("instagram"):
+                    result = await process_resolve_stories(job, repo, bot)
+            elif job["job_type"] == "deliver_story":
+                result = await process_deliver_story(job, repo, bot)
+            elif job["job_type"] == "poll_watch":
+                async with provider_concurrency.for_platform("instagram"):
+                    result = await process_poll_watch(job, db)
+            elif job["job_type"] == "record_live":
+                async with provider_concurrency.for_platform("instagram"):
+                    result = await process_record_live(job, db)
+            elif job["job_type"] == "finalize_live":
+                result = await process_finalize_live(job, db, bot)
+            elif job["job_type"] == "purge_archive":
+                result = await process_purge_archive(job, repo)
+            elif job["job_type"] == "purge_account":
+                result = await process_purge_account(job, repo)
+            elif job["job_type"] == "archive_profile_media":
+                async with provider_concurrency.for_platform("tiktok"):
+                    result = await process_archive_profile_media(job, repo)
+            elif job["job_type"] == "deliver_profile_photos":
+                result = await process_deliver_profile_photos(job, repo, bot)
+            elif job["job_type"] == "validate_profile_import":
+                async with provider_concurrency.for_platform("tiktok"):
+                    result = await process_validate_profile_import(job)
+            elif job["job_type"] == "import_profile":
+                async with provider_concurrency.for_platform("tiktok"):
+                    result = await process_import_profile(job, repo)
+            elif job["job_type"] == "sync_profile":
+                async with provider_concurrency.for_platform("tiktok"):
+                    result = await process_sync_profile(job, repo)
+            elif job["job_type"] == "full_sync_profile":
+                async with provider_concurrency.for_platform("tiktok"):
+                    result = await process_full_sync_profile(job, repo)
+            elif job["job_type"] == "sync_profile_highlights":
+                async with provider_concurrency.for_platform("tiktok"):
+                    result = await process_sync_profile_highlights(job, repo)
+            elif job["job_type"] == "archive_highlight_story_media":
+                async with provider_concurrency.for_platform("tiktok"):
+                    result = await process_archive_highlight_story_media(job, repo)
+            else:
+                raise ValueError(f"Unknown job type: {job['job_type']}")
+        except TerminalProviderError as exc:
+            await complete_terminal_failure(repo, queue, bot, msg, job_id, job, exc)
+        except TikTokProfileValidationFailure as exc:
+            # Validation errors are rendered through the Mini App status API;
+            # do not expose provider details or send an unrelated bot message.
+            await repo.fail_job(job_id, exc.code.upper(), exc.code)
+            await queue.archive(msg["msg_id"])
+        except TikTokProfileImportFailure as exc:
+            await repo.fail_job(job_id, exc.code.upper(), exc.code)
+            await queue.archive(msg["msg_id"])
+        except TikTokProfileSyncFailure as exc:
+            await repo.fail_job(job_id, exc.code.upper(), exc.code)
+            await queue.archive(msg["msg_id"])
+        except TikTokProfileFullSyncFailure as exc:
+            await repo.fail_job(job_id, exc.code.upper(), exc.code)
+            await queue.archive(msg["msg_id"])
+        except TikTokProfileHighlightSyncFailure as exc:
+            # Highlight metadata failures are Mini App status only.  Do
+            # not emit a bot notice that could itself strand queue cleanup.
+            await repo.fail_job(job_id, exc.code.upper(), exc.code)
+            await queue.archive(msg["msg_id"])
+        except TikTokHighlightStoryMediaFailure as exc:
+            # Feature-disabled and malformed/manual-only Highlight media
+            # jobs are terminal status-only outcomes, never Instagram
+            # retries or unrelated Telegram notifications.
+            await complete_highlight_story_media_failure(repo, queue, msg, job_id, exc)
+        except Exception as exc:
+            try:
+                capture_job_exception(exc, job)
+            except Exception as report_error:
+                logger.warning("report_failed %s", type(report_error).__name__)
+            if msg["read_ct"] >= settings.queue_max_attempts:
+                await dead_letter(db, queue, repo, msg, job_id, exc)
+                await notify(bot, job["telegram_chat_id"], "❌ Instagram is temporarily unavailable for this link. Please try again later.")
+            # Otherwise do not archive: VT expiry is the retry mechanism.
+        else:
+            # Infrastructure errors here must never enter processor failure handling.
+            await persist_result(repo, queue, msg, job_id, result, pending, sleep)
+        finally:
+            stop.set()
+            hb.cancel()
+            await asyncio.gather(hb, return_exceptions=True)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except Exception as exc:
+        logger.error("worker_exit %s", type(exc).__name__)
+        raise SystemExit(1) from None
