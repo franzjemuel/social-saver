@@ -3,12 +3,13 @@ import asyncio
 from contextlib import AsyncExitStack, nullcontext
 from types import SimpleNamespace
 import hashlib
+from itertools import product
 import json
 import os
 from pathlib import Path
 import sys
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import asyncpg
 import pytest
@@ -35,6 +36,14 @@ ROOT = Path(__file__).resolve().parents[2]
 DSN = os.environ.get('TEST_DATABASE_URL')
 pytestmark = [pytest.mark.skipif(not DSN, reason='run scripts/test-integration.sh for disposable Postgres/PGMQ'),
               pytest.mark.asyncio(loop_scope='module')]
+
+
+# Close to a UUID, but invalid for both the worker and PostgreSQL.
+_NEAR = '0f8fad5b-d9cb-469f-a165-70867728950e'
+UUID_LIKE = [
+    _NEAR[:-1], _NEAR + '0', _NEAR[:-1] + 'g', _NEAR + '\n', _NEAR + '\nx',
+    'g' * 32, '-' * 36, '',
+]
 
 
 @pytest_asyncio.fixture(scope='module', loop_scope='module')
@@ -1273,13 +1282,97 @@ async def test_quarantine_atomicity(database, transactional):
     assert await counts() == (0, 1, 1, 1)
 
 
+async def test_held_jobs_are_never_read_until_their_type_is_allowed(database, monkeypatch):
+    monkeypatch.setattr('core.queue.POLL_SECONDS', 0)
+    pool, repo = database.pool, Repository(database.pool)
+    queue = JobQueue(pool, visibility_seconds=0)
+    owner = await pool.fetchval('insert into app_users default values returning id')
+    held_job = await repo.create_job(owner, 0, 'resolve_stories', {'target': 'example'})
+    allowed_job = await repo.create_job(owner, 0, 'test', {})
+    # The held message is older, so it would block a plain first-in-first-out read.
+    held = await queue.send(str(held_job))
+    allowed = await queue.send(str(allowed_job))
+    mine = (held, allowed)
+
+    async def state():
+        return {row['msg_id']: (row['read_ct'], row['vt']) for row in await pool.fetch(
+            'select msg_id,read_ct,vt from pgmq.q_media_jobs where msg_id=any($1::bigint[])', mine)}
+
+    before = await state()
+    assert await queue.claim_allowed(frozenset()) == []
+    assert await state() == before
+    for attempt in range(1, 6):
+        rows = await queue.claim_allowed({'test'}, 10)
+        assert [(r['msg_id'], r['read_ct']) for r in rows if r['msg_id'] in mine] == [(allowed, attempt)]
+    # Five polls, more than queue_max_attempts, neither counted nor delayed it.
+    assert (await state())[held] == before[held] == (0, before[held][1])
+
+    # Same row shape, visibility and count as pgmq.read() once it is allowed.
+    queue.visibility_seconds = 60
+    rows = {r['msg_id']: r for r in await queue.claim_allowed({'test', 'resolve_stories'}, 10)}
+    assert rows[held]['read_ct'] == 1
+    assert rows[held]['message'] == {'version': 1, 'job_id': str(held_job)}
+    assert 55 < (rows[held]['vt'] - await pool.fetchval('select clock_timestamp()')).total_seconds() <= 60
+    assert not {r['msg_id'] for r in await queue.claim_allowed({'test', 'resolve_stories'}, 10)} & set(mine)
+    for mid in mine:
+        await queue.archive(mid)
+
+
+async def test_uuid_like_job_ids_never_break_a_claim(database, monkeypatch):
+    """A failed cast would fail the whole claim and block every job behind it."""
+    from core import queue as queue_module
+    monkeypatch.setattr(queue_module, 'POLL_SECONDS', 0)
+    pool = database.pool
+    queue, repo = JobQueue(pool, visibility_seconds=0), Repository(pool)
+    digits = uuid4().hex
+    canonical = str(UUID(digits))
+    # Every hyphen layout the claim pattern accepts, so each one is really cast.
+    layouts = [
+        digits[:8] + a + digits[8:12] + b + digits[12:16] + c + digits[16:20] + d + digits[20:]
+        for a, b, c, d in product(('', '-'), repeat=4)
+    ]
+    malformed = UUID_LIKE + [
+        '{' + canonical, '{' + canonical + '}', 'urn:uuid:' + canonical,
+        '-'.join(digits[i:i + 2] for i in range(0, 32, 2)), '\uff11' * 32,
+    ]
+    sent = [await pool.fetchval("select pgmq.send('media_jobs',$1::jsonb,0)", {'version': 1, 'job_id': value})
+            for value in layouts + [layouts[-1].upper()] + malformed]
+    owner = await pool.fetchval('insert into app_users default values returning id')
+    sent.append(await queue.send(str(await repo.create_job(owner, 0, 'test', {}))))
+    try:
+        assert set(sent) <= {row['msg_id'] for row in await queue.claim_allowed({'test'}, 200)}
+        # Negative control: a pattern that is too loose breaks the claim here.
+        strict = "'^[0-9a-fA-F]{{8}}-?([0-9a-fA-F]{{4}}-?){{3}}[0-9a-fA-F]{{12}}$'"
+        assert strict in queue_module.CLAIM_ALLOWED
+        monkeypatch.setattr(queue_module, 'CLAIM_ALLOWED',
+                            queue_module.CLAIM_ALLOWED.replace(strict, "'^[0-9a-fA-F-]{{32,36}}$'"))
+        with pytest.raises(asyncpg.InvalidTextRepresentationError):
+            await queue.claim_allowed({'test'}, 200)
+    finally:
+        for mid in sent:
+            await queue.archive(mid)
+
+
+async def test_allowed_claims_do_not_share_a_message(database, monkeypatch):
+    monkeypatch.setattr('core.queue.POLL_SECONDS', 0)
+    queue, repo = JobQueue(database.pool), Repository(database.pool)
+    owner = await database.pool.fetchval('insert into app_users default values returning id')
+    sent = [await queue.send(str(await repo.create_job(owner, 0, 'test', {}))) for _ in range(3)]
+    claims = await asyncio.gather(*(queue.claim_allowed({'test'}) for _ in range(5)))
+    claimed = [r['msg_id'] for rows in claims for r in rows if r['msg_id'] in sent]
+    assert len(claimed) == len(set(claimed))
+    for mid in sent:
+        await queue.archive(mid)
+
+
 async def test_real_worker_completes_and_archives_job(database, tmp_path):
     await _worker_roundtrip(database, tmp_path)
 
 
 async def test_real_worker_quarantines_bad_messages(database, tmp_path):
     bad = {}
-    for body in ({"version": 1}, {"version": 1, "job_id": "not-a-uuid"}, []):
+    uuid_like = [{"version": 1, "job_id": value} for value in UUID_LIKE]
+    for body in ({"version": 1}, {"version": 1, "job_id": "not-a-uuid"}, [], *uuid_like):
         mid = await database.pool.fetchval("select pgmq.send('media_jobs',$1::jsonb,0)", body)
         bad[mid] = body
     await _worker_roundtrip(database, tmp_path, bad)
@@ -1290,12 +1383,17 @@ async def _worker_roundtrip(database, tmp_path, bad=None):
     queue = JobQueue(database.pool)
     owner = await database.pool.fetchval('insert into app_users default values returning id')
     job_id = await repo.create_job(owner, 0, 'test', {'roundtrip': ['real', 'worker']})
+    # Queued first, so the worker must pass over it. The token below is fake and
+    # deliberately present: it must not make this paid job runnable.
+    held_job = await repo.create_job(owner, 0, 'resolve_stories', {'target': 'example'})
+    held_message = await queue.send(str(held_job))
     message_id = await queue.send(str(job_id))
     # No real Telegram/provider/R2 credentials and no inherited telemetry settings.
     env = {
         'PATH': os.defpath, 'DATABASE_URL': DSN, 'APP_ENV': 'test', 'PORT': '0',
         'TELEGRAM_BOT_TOKEN': '123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi',
         'QUEUE_NAME': 'media_jobs', 'PYTHONUNBUFFERED': '1',
+        'ALLOWED_JOB_TYPES': 'test,resolve_stories', 'APIFY_API_TOKEN': 'not-a-real-token',
     }
     log_path = tmp_path / 'worker.log'
     with log_path.open('wb') as output:
@@ -1342,6 +1440,11 @@ async def _worker_roundtrip(database, tmp_path, bad=None):
             assert duplicate['result'] == job['result']
             assert duplicate['started_at'] == job['started_at']
             assert duplicate['completed_at'] == job['completed_at']
+            assert await database.pool.fetchval(
+                'select read_ct from pgmq.q_media_jobs where msg_id=$1', held_message) == 0
+            held = await repo.get_job(held_job)
+            assert held['status'] == 'queued' and held['started_at'] is None
+            await queue.archive(held_message)
         finally:
             if process.returncode is None:
                 process.terminate()
@@ -1350,13 +1453,13 @@ async def _worker_roundtrip(database, tmp_path, bad=None):
                 except asyncio.TimeoutError:
                     process.kill()
                     await process.wait()
-            # SIGTERM can leave a five-second server-side poll alive after the
-            # process exits. Do not let it claim the next test's first message.
+            # SIGTERM can leave a claim running on the server after the process
+            # exits. Do not let it take the next test's first message.
             async with asyncio.timeout(10):
                 while await database.pool.fetchval(
                     """select exists(select from pg_stat_activity
                        where datname=current_database() and pid<>pg_backend_pid()
-                         and state='active' and query like 'select * from pgmq.read_with_poll(%')"""
+                         and state='active' and query like '%with eligible as (%')"""
                 ):
                     await asyncio.sleep(0.1)
 

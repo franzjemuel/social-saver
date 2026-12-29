@@ -18,7 +18,7 @@ def test_normalize_public_profile():
 
 
 @pytest.mark.asyncio
-async def test_resolves_public_story_rows(monkeypatch):
+async def test_resolves_public_story_rows(monkeypatch, paid_providers_on):
     def handler(request):
         assert request.headers["authorization"] == "Bearer private-token"
         assert request.url.params["maxTotalChargeUsd"] == "0.05"
@@ -46,7 +46,7 @@ async def test_missing_token_stops_before_network():
 
 
 @pytest.mark.asyncio
-async def test_monitoring_requests_only_new(monkeypatch):
+async def test_monitoring_requests_only_new(monkeypatch, paid_providers_on):
     def handler(request):
         assert json.loads(request.content)["onlyNew"] is True
         return httpx.Response(200, json=[])

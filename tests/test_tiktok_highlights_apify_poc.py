@@ -85,7 +85,7 @@ async def test_live_call_is_gated_before_network(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_documented_apify_payload_and_normalized_discovery(monkeypatch):
+async def test_documented_apify_payload_and_normalized_discovery(monkeypatch, paid_providers_on):
     monkeypatch.setenv("SOCIAL_SAVER_HIGHLIGHTS_POC_LIVE", "1")
     def handler(request):
         assert request.url.path.endswith("25j9k3sawJYKrKL2X/run-sync-get-dataset-items")
@@ -102,7 +102,7 @@ async def test_documented_apify_payload_and_normalized_discovery(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_documented_apify_story_payload_and_http_errors(monkeypatch):
+async def test_documented_apify_story_payload_and_http_errors(monkeypatch, paid_providers_on):
     monkeypatch.setenv("SOCIAL_SAVER_HIGHLIGHTS_POC_LIVE", "1")
     calls = 0
     def handler(request):
@@ -121,7 +121,7 @@ async def test_documented_apify_story_payload_and_http_errors(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_profile_not_found_and_provider_failure_are_sanitized(monkeypatch):
+async def test_profile_not_found_and_provider_failure_are_sanitized(monkeypatch, paid_providers_on):
     monkeypatch.setenv("SOCIAL_SAVER_HIGHLIGHTS_POC_LIVE", "1")
     statuses = iter((404, 502))
     def handler(request):
@@ -136,7 +136,7 @@ async def test_profile_not_found_and_provider_failure_are_sanitized(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_authentication_charge_and_timeout_failures_are_sanitized(monkeypatch):
+async def test_authentication_charge_and_timeout_failures_are_sanitized(monkeypatch, paid_providers_on):
     monkeypatch.setenv("SOCIAL_SAVER_HIGHLIGHTS_POC_LIVE", "1")
     statuses = iter((401, 403, 402, 408))
 
@@ -158,7 +158,7 @@ async def test_authentication_charge_and_timeout_failures_are_sanitized(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_network_timeout_is_sanitized(monkeypatch):
+async def test_network_timeout_is_sanitized(monkeypatch, paid_providers_on):
     monkeypatch.setenv("SOCIAL_SAVER_HIGHLIGHTS_POC_LIVE", "1")
 
     def handler(request):

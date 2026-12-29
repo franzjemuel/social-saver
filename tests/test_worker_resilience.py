@@ -36,16 +36,16 @@ class Harness:
         stop = asyncio.Event()
         pending = iter(events)
 
-        async def claim(qty):
+        async def claim(job_types, qty):
             assert qty == 1
             event = next(pending)
-            if self.queue.claim.await_count == len(events):
+            if self.queue.claim_allowed.await_count == len(events):
                 stop.set()
             if isinstance(event, BaseException):
                 raise event
             return [] if event is None else [event]
 
-        self.queue.claim.side_effect = claim
+        self.queue.claim_allowed.side_effect = claim
         await worker.run_worker(self.db, self.repo, self.queue, self.bot, "worker",
                                 stop_signal=stop, sleep=self.sleep)
 

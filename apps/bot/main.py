@@ -5,6 +5,7 @@ from aiogram.types import Message, CallbackQuery, LabeledPrice
 from aiogram.exceptions import TelegramAPIError
 from core.config import settings
 from core.database import Database
+from core.job_policy import job_type_enabled, watch_mode_enabled
 from core.queue import JobQueue
 from core.repository import Repository
 from core.archive_ui import entry_text, entry_keyboard, confirm_keyboard
@@ -106,6 +107,12 @@ async def main():
         await message.answer(f"Too many requests at once. Try again in about {max(1,int(result.reset-time.time()))} seconds.")
         return False
 
+    async def feature_ok(message, enabled):
+        # Refuse before using quota, resolving a profile or queuing work.
+        if enabled: return True
+        await message.answer("This feature is temporarily unavailable. Please try again later.")
+        return False
+
     def is_admin(message):
         return bool(message.from_user and message.from_user.id in admin_telegram_ids)
 
@@ -167,6 +174,7 @@ async def main():
             await message.answer("Usage: /stories @public_username"); return
         try: target=normalize_public_profile(parts[1])
         except UnsupportedUrl as exc: await message.answer(str(exc)); return
+        if not await feature_ok(message,job_type_enabled("resolve_stories")): return
         uid=await user_id(message)
         if not await velocity_ok(message,uid): return
         jid=await repo.create_job(uid,message.chat.id,"resolve_stories",{"target":target})
@@ -252,6 +260,7 @@ async def main():
     async def add_watch(message:Message,mode):
         parts=(message.text or "").split(maxsplit=1)
         if len(parts)!=2: await message.answer("Usage: /watch @instagram_username"); return
+        if not await feature_ok(message,watch_mode_enabled(mode)): return
         uid=await user_id(message)
         if not await velocity_ok(message,uid): return
         _,limit=await entitlements.int_feature(uid,"watch_slots")
@@ -291,6 +300,7 @@ async def main():
         parts=(message.text or "").split(maxsplit=1)
         if len(parts)!=2:
             await message.answer("Usage: /savefriend @instagram_username"); return
+        if not await feature_ok(message,watch_mode_enabled("stories")): return
         uid=await user_id(message)
         if not await velocity_ok(message,uid): return
         _,watch_limit=await entitlements.int_feature(uid,"watch_slots")
@@ -344,6 +354,7 @@ async def main():
             return
         try: canonical=normalize_instagram_url(parts[1].strip())
         except UnsupportedUrl as exc: await message.answer(f"Unsupported link: {exc}"); return
+        if not await feature_ok(message,job_type_enabled("resolve_media")): return
         uid=await user_id(message)
         if not await velocity_ok(message,uid): return
         decision=await entitlements.authorize_archive(uid)
@@ -409,6 +420,7 @@ async def main():
             try: canonical = normalize_tiktok_quick_save_url(text)
             except UnsupportedUrl as exc:
                 await message.answer(str(exc)); return
+            if not await feature_ok(message, job_type_enabled("tiktok_quick_save")): return
             uid = await user_id(message)
             if not await velocity_ok(message, uid): return
             jid = await repo.create_job(uid, message.chat.id, "tiktok_quick_save", {"url":canonical})
@@ -417,6 +429,7 @@ async def main():
             return
         try: canonical=normalize_instagram_url(text)
         except UnsupportedUrl as exc: await message.answer(f"Unsupported link: {exc}"); return
+        if not await feature_ok(message,job_type_enabled("resolve_media")): return
         uid=await user_id(message)
         if not await velocity_ok(message,uid): return
         jid=await repo.create_job(uid,message.chat.id,"resolve_media",{"url":canonical}); await queue.send(str(jid))

@@ -18,6 +18,7 @@ from urllib.parse import quote
 
 import httpx
 
+from core.paid_providers import APIFY_TIKTOK_HIGHLIGHTS, paid_provider_enabled
 from providers.base import SourceUnavailable, UnsupportedUrl
 from providers.tiktok.provider import normalize_tiktok_profile_target
 
@@ -306,6 +307,9 @@ class ApifyTikTokHighlightsPoc:
             "maxTotalChargeUsd": f"{self._max_charge_usd:.2f}",
             "limit": str(MAX_DATASET_ITEMS),
         }
+        # Last gate before money can be spent, in addition to the POC's own gates.
+        if not paid_provider_enabled(APIFY_TIKTOK_HIGHLIGHTS):
+            raise LiveHighlightsCallNotAuthorized("Paid TikTok Highlights calls are not enabled")
         try:
             async with httpx.AsyncClient(timeout=self._timeout_seconds + 30, follow_redirects=False) as client:
                 response = await client.post(endpoint, params=params, headers={"Authorization": f"Bearer {self._token}"}, json=payload)

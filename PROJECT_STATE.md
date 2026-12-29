@@ -1,5 +1,9 @@
 # Project state
 
+## Job allowlist and paid-provider switches — review only
+
+No job type runs and no paid provider can be called unless it is explicitly enabled. Blocked jobs stay queued without using attempts. See docs/job-allowlist-and-paid-switches.md. Stacked on the unmerged worker crash safety PR. No migration, deployment, hosted database access or live provider request. Hosted PGMQ version and table permissions are not verified.
+
 ## Worker crash safety — review only
 
 Malformed messages are quarantined atomically. Three timed completion writes use 2s and 4s delays. The same worker can recover up to 32 unsaved results on redelivery of running jobs, including after the processor attempt limit. No hosted worker was started or tested.
