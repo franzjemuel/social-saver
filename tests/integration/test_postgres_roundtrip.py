@@ -1302,6 +1302,15 @@ async def _worker_roundtrip(database, tmp_path, bad=None):
                 except asyncio.TimeoutError:
                     process.kill()
                     await process.wait()
+            # SIGTERM can leave a five-second server-side poll alive after the
+            # process exits. Do not let it claim the next test's first message.
+            async with asyncio.timeout(10):
+                while await database.pool.fetchval(
+                    """select exists(select from pg_stat_activity
+                       where datname=current_database() and pid<>pg_backend_pid()
+                         and state='active' and query like 'select * from pgmq.read_with_poll(%')"""
+                ):
+                    await asyncio.sleep(0.1)
 
 
 async def test_tiktok_quick_save_delivery_claim_is_durable_and_tenant_scoped(database):
