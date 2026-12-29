@@ -38,7 +38,7 @@ class FakeProvider:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("initialized,expected_jobs",[(False,0),(True,2)])
-async def test_public_story_poll_baselines_then_fans_out(monkeypatch,initialized,expected_jobs):
+async def test_public_story_poll_baselines_then_fans_out(monkeypatch,paid_providers_on,initialized,expected_jobs):
     watch={
         "id":"watch-1","user_id":"user-1","status":"active","platform":"instagram",
         "target_key":"nasa","target_display":"nasa","content_mode":"stories",

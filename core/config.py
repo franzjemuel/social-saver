@@ -10,6 +10,9 @@ class Settings(BaseSettings):
     port: int = 8080
     api_cors_origins: str = ""
     queue_name: str = "media_jobs"
+    # Comma-separated job types that may be queued and executed. Empty means
+    # none. See core/job_policy.py; paid switches are in core/paid_providers.py.
+    allowed_job_types: str = ""
     queue_visibility_seconds: int = 60
     queue_max_attempts: int = 3
     queue_heartbeat_seconds: int = 20

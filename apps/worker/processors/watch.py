@@ -2,6 +2,7 @@ from providers.instagram.watch import InstagramWatchProvider
 from providers.instagram.apify_stories import ApifyInstagramStoriesProvider, story_job_input
 from providers.base import DiscoveredMedia
 from core.config import settings
+from core.job_policy import watch_part_enabled
 from core.watches import WatchService
 
 async def process_poll_watch(job,db):
@@ -11,16 +12,23 @@ async def process_poll_watch(job,db):
     if not watch or watch["status"]!="active": return {"skipped":True}
     if watch["platform"]!="instagram": raise ValueError("Unsupported watch platform")
 
+    mode=watch["content_mode"]
+    poll_posts=mode in ("posts","both") and watch_part_enabled("posts")
+    poll_stories=mode in ("stories","both") and watch_part_enabled("stories")
+    # Disabled is not an error: do not touch the cursor or the failure count,
+    # which would stop the watch after five polls.
+    if not (poll_posts or poll_stories): return {"skipped":True,"reason":"CONTENT_DISABLED"}
+
     cursor=dict(watch["cursor"])
     all_items=[]
     new_cursor=dict(cursor)
     queued=0
     try:
-        if watch["content_mode"] in ("posts","both"):
+        if poll_posts:
             posts,post_cursor=await InstagramWatchProvider(db.pool).discover(watch["target_key"],cursor.get("posts",{}),12)
             for item in posts: item.content_kind="post"
             all_items.extend(posts); new_cursor["posts"]=post_cursor
-        if watch["content_mode"] in ("stories","both"):
+        if poll_stories:
             prior=cursor.get("stories",{})
             provider=ApifyInstagramStoriesProvider(
                 settings.apify_api_token,settings.apify_stories_actor_id,

@@ -1,7 +1,10 @@
 # Backlog
 
 ## P0 launch blockers
-- [ ] Keep the worker offline until the job allowlist and paid-provider switch merge and restoration is separately authorized. Address duplicate side effects after process loss, cache eviction or redelivery to another worker separately.
+- [ ] Keep the worker offline until the job allowlist and paid-provider switches merge, the durable attempt record below merges, and restoration is separately authorized.
+- [ ] Add a durable attempt record before paid calls, Telegram sends and deletions, so an ambiguous outcome is never repeated automatically (needs a migration).
+- [ ] Make `dispatch_due_watches()` respect disabled job types and skip watches that already have a queued poll (needs a migration).
+- [ ] Before worker recovery: stop endless retries of results that can never be saved, stop `failed` jobs from rerunning on redelivery, stop jobs from being failed without ever running, and add startup backoff.
 - [ ] Review and staging-test PR #37: real persistent Telegram chat buttons, contextual inline Web App launch buttons, correct published archive/Add Profile destinations, and unchanged TikTok Quick Save.
 - [ ] Design tenant-scoped personal /status separate from admin-only global system health and durable notification outbox.
 - [ ] Build Instagram/TikTok universal one-paste intent router with explicit media/profile/story actions and capability gates.

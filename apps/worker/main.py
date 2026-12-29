@@ -3,6 +3,7 @@ from uuid import UUID
 from aiogram import Bot
 from core.config import settings
 from core.database import Database
+from core.job_policy import parse_job_types, runnable_job_types
 from core.queue import JobQueue
 from core.repository import Repository
 from providers.base import TerminalProviderError
@@ -37,6 +38,7 @@ COMPLETION_ATTEMPTS = 3
 COMPLETION_DELAY = 2
 COMPLETION_WRITE_TIMEOUT = 10
 MAX_PENDING_RESULTS = 32
+IDLE_DELAY = 5
 
 
 async def notify(bot, chat_id, text):
@@ -137,6 +139,9 @@ async def main():
 
     readiness_server = await start_readiness_server(ready_probe, port=settings.port)
 
+    _, unknown = parse_job_types(settings.allowed_job_types)
+    logger.warning("job_types runnable=%s unknown_count=%d",
+                   ",".join(sorted(runnable_job_types())) or "none", unknown)
     await run_worker(db, repo, queue, bot, worker_id)
 
 
@@ -181,7 +186,11 @@ async def persist_result(repo, queue, msg, job_id, result, pending, sleep):
 async def run_iteration(db, repo, queue, bot, worker_id, sleep, pending):
     await db.pool.execute(
         "update worker_heartbeats set last_seen_at=now() where worker_id=$1", worker_id)
-    for msg in await queue.claim(1):
+    runnable = runnable_job_types()
+    if not runnable:
+        await sleep(IDLE_DELAY)
+        return
+    for msg in await queue.claim_allowed(runnable, 1):
         body = msg["message"]
         raw = body.get("job_id") if isinstance(body, dict) else None
         try:
@@ -192,6 +201,11 @@ async def run_iteration(db, repo, queue, bot, worker_id, sleep, pending):
             await quarantine(db, msg)
             continue
         job = await repo.get_job(job_id)
+        # The claim query already excludes these. Never start, fail or archive one
+        # that still arrives here, whatever its status or read count.
+        if job and job["job_type"] not in runnable:
+            logger.warning("job_held %s %s", msg["msg_id"], job_id)
+            continue
         if not job or job["status"] == "completed":
             pending.pop(job_id, None)
             await queue.archive(msg["msg_id"])

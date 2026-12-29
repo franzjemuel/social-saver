@@ -4,6 +4,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from core.paid_providers import APIFY_INSTAGRAM_STORIES, paid_provider_enabled
 from providers.base import ResolvedAsset, ResolvedMedia, TerminalProviderError, UnsupportedUrl
 
 
@@ -45,6 +46,9 @@ class ApifyInstagramStoriesProvider:
             "maxTotalChargeUsd": str(self.max_charge_usd),
             "timeout": "120",
         }
+        # Last gate before money can be spent; a configured token is not consent.
+        if not paid_provider_enabled(APIFY_INSTAGRAM_STORIES):
+            raise PublicStoryProviderError("Public Story downloads are not enabled")
         try:
             async with httpx.AsyncClient(timeout=150, follow_redirects=True) as client:
                 response = await client.post(

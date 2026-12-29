@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 from core.config import settings
 from core.database import Database
 from core.repository import ProfileImportIdempotencyConflict, Repository
+from core.job_policy import job_type_enabled
 from core.queue import JobQueue
 from core.rate_limits import AbuseLimiter
 from core.entitlements import EntitlementService
@@ -69,6 +70,17 @@ async def current_identity(
     if deletion and deletion["deletion_requested_at"] is not None:
         raise HTTPException(status_code=410, detail="account_deletion_in_progress")
     return {"app_user_id": app_user_id, "telegram_user_id": identity.telegram_user_id}
+
+
+
+def _require_job_type(job_type: str) -> None:
+    """Refuse new work the worker would not run, before any side effect.
+
+    Archive and account deletion are deliberately not gated: hiding the data
+    takes effect at once, and the cleanup job waits safely in the queue.
+    """
+    if not job_type_enabled(job_type):
+        raise HTTPException(status_code=503, detail="job_type_disabled")
 
 
 @asynccontextmanager
@@ -460,6 +472,7 @@ async def create_tiktok_profile_validation(
         raise HTTPException(status_code=422, detail="invalid_target") from None
     if _repo is None or _queue is None:
         raise HTTPException(status_code=503, detail="api_not_ready")
+    _require_job_type("validate_profile_import")
     try:
         job = await _repo.create_owned_profile_import_validation_job(
             identity["app_user_id"],
@@ -502,6 +515,7 @@ async def confirm_profile_import(validation_job_id: str, identity=Depends(curren
         parsed = UUID(validation_job_id)
     except ValueError:
         raise HTTPException(status_code=404, detail="profile_import_not_found") from None
+    _require_job_type("import_profile")
     job = await _repo.create_owned_profile_import_job(
         identity["app_user_id"], identity["telegram_user_id"], parsed, queue_name=_queue.queue_name,
     )
@@ -589,6 +603,7 @@ def _profile_video_download_filename(platform: str, platform_post_id: str) -> st
 async def sync_profile_archive(profile_id: str, identity=Depends(current_identity)):
     if _repo is None or _queue is None:
         raise HTTPException(status_code=503, detail="api_not_ready")
+    _require_job_type("sync_profile")
     try:
         job = await _repo.create_owned_profile_sync_job(identity["app_user_id"], identity["telegram_user_id"], UUID(profile_id), queue_name=_queue.queue_name)
     except ValueError:
@@ -655,6 +670,7 @@ async def sync_profile_highlights(profile_id: str, identity=Depends(current_iden
         raise HTTPException(status_code=404, detail="profile_highlights_sync_not_found")
     if _repo is None or _queue is None:
         raise HTTPException(status_code=503, detail="api_not_ready")
+    _require_job_type("sync_profile_highlights")
     try:
         job = await _repo.create_owned_profile_highlight_sync_job(
             identity["app_user_id"], identity["telegram_user_id"], UUID(profile_id), queue_name=_queue.queue_name,
@@ -697,6 +713,7 @@ async def profile_highlight_sync_status(job_id: str, identity=Depends(current_id
 async def full_sync_profile_archive(profile_id: str, identity=Depends(current_identity)):
     if _repo is None or _queue is None:
         raise HTTPException(status_code=503, detail="api_not_ready")
+    _require_job_type("full_sync_profile")
     try:
         job = await _repo.create_owned_profile_full_sync_job(
             identity["app_user_id"],
@@ -774,6 +791,7 @@ async def archive_profile_media(profile_id: str, identity=Depends(current_identi
         parsed = UUID(profile_id)
     except ValueError:
         raise HTTPException(status_code=404, detail="profile_archive_not_found") from None
+    _require_job_type("archive_profile_media")
     job = await _repo.create_owned_profile_media_job(
         identity["app_user_id"], identity["telegram_user_id"], parsed, queue_name=_queue.queue_name,
     )
@@ -793,6 +811,7 @@ async def archive_profile_post_media(profile_id: str, post_id: str, identity=Dep
         post = UUID(post_id)
     except ValueError:
         raise HTTPException(status_code=404, detail="profile_archive_not_found") from None
+    _require_job_type("archive_profile_media")
     job = await _repo.create_owned_profile_media_job(
         identity["app_user_id"], identity["telegram_user_id"], profile, post, queue_name=_queue.queue_name,
     )
@@ -841,6 +860,7 @@ async def archive_highlight_story_media(profile_id: str, membership_id: str, ide
         profile, membership = UUID(profile_id), UUID(membership_id)
     except ValueError:
         raise HTTPException(status_code=404, detail="highlight_media_not_found") from None
+    _require_job_type("archive_highlight_story_media")
     job = await _repo.create_owned_highlight_story_media_job(
         identity["app_user_id"], identity["telegram_user_id"], profile, membership,
         queue_name=_queue.queue_name,
@@ -942,6 +962,7 @@ async def send_archived_photos_to_telegram(profile_id: str, post_id: str, identi
         post = UUID(post_id)
     except ValueError:
         raise HTTPException(status_code=404, detail="profile_archive_not_found") from None
+    _require_job_type("deliver_profile_photos")
     user_id = identity["app_user_id"]
     plan = await _entitlements.plan_for(user_id)
     limit = await _abuse.check(user_id, plan)
@@ -1173,6 +1194,7 @@ async def save_media(
         raise HTTPException(status_code=422, detail="unsupported_url") from None
     if _repo is None or _queue is None or _entitlements is None or _abuse is None:
         raise HTTPException(status_code=503, detail="api_not_ready")
+    _require_job_type("resolve_media")
     uid = identity["app_user_id"]
     unlimited = await _entitlements.is_unlimited(uid)
     if body.archive:
